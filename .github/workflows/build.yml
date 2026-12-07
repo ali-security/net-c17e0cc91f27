@@ -1,0 +1,131 @@
+# Seal build workflow for golang.org/x/net.
+# Upstream (go.googlesource.com/net) has no GitHub Actions CI; it is tested by
+# the Go project's LUCI builders, which run `go test ./...` on the two supported
+# Go releases. This workflow mirrors that: build + full `go test ./...` on
+# Go 1.24 (the go.mod `go` directive) and Go 1.25 (current at release time,
+# enables the synctest-gated tests), and produces the module zip that
+# proxy.golang.org serves, via golang.org/x/mod/zip.CreateFromDir.
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test names to run instead of the full suite"
+        required: false
+        default: ""
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-test:
+    name: build-test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.24.x", "1.25.x"]
+    env:
+      GOTOOLCHAIN: local
+      MODULE: golang.org/x/net
+      VERSION: v0.45.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Produce module zip
+        if: matrix.go == '1.24.x'
+        run: |
+          set -euo pipefail
+          helper="$RUNNER_TEMP/modzip"
+          mkdir -p "$helper" "$RUNNER_TEMP/out"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$helper" && go mod init example.com/modzip && go get golang.org/x/mod@v0.28.0)
+          # Copy the module tree without this Seal-authored workflow, which is
+          # not part of the upstream module.
+          src="$RUNNER_TEMP/modsrc"
+          mkdir -p "$src"
+          tar --exclude=./.git -cf - . | tar -xf - -C "$src"
+          rm -f "$src/.github/workflows/build.yml"
+          find "$src/.github" -depth -type d -empty -delete
+          (cd "$helper" && go run . "$MODULE" "$VERSION" "$src" "$RUNNER_TEMP/out/$VERSION.zip")
+          mkdir -p build_output
+          cp "$RUNNER_TEMP/out/$VERSION.zip" build_output/
+          unzip -l "build_output/$VERSION.zip" | tail -1
+
+      - name: Build
+        run: |
+          go version
+          go build ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            go test -count=1 -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            log="$RUNNER_TEMP/scoped.log"
+          else
+            # -count=1: never reuse test results from the restored Go build cache.
+            go test -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+            log="$RUNNER_TEMP/full.log"
+          fi
+          echo "================ PACKAGE RESULTS ================"
+          awk '/^(ok|FAIL|\?)[[:space:]]/' "$log"
+          echo "================ SKIPPED TESTS (name: reason) ================"
+          # go test -v prints a test's t.Skip message after its "=== RUN/CONT/NAME"
+          # header; remember the last such message per test name and print it
+          # next to each "--- SKIP" line.
+          awk '
+            /^=== (RUN|CONT|NAME|PAUSE)[[:space:]]/ {cur=$3; next}
+            /^[[:space:]]*--- (PASS|FAIL):/ {next}
+            /^[[:space:]]*--- SKIP:/ {n=$3; r=(n in msg) ? msg[n] : "(no message logged)"; print "--- SKIP: " n " => reason: " r; next}
+            /^[[:space:]]+[^[:space:]]+\.go:[0-9]+:/ && cur != "" {m=$0; gsub(/^[[:space:]]+/,"",m); msg[cur]=m}
+          ' "$log" | sort -u
+          awk -v go="${{ matrix.go }}" '
+            /^--- PASS/ {tp++} /^--- FAIL/ {tf++} /^--- SKIP/ {ts++}
+            /^[[:space:]]*--- PASS/ {ap++} /^[[:space:]]*--- FAIL/ {af++} /^[[:space:]]*--- SKIP/ {as++}
+            END {printf "TEST SUMMARY (go %s): top-level %d passed, %d failed, %d skipped; including subtests %d passed, %d failed, %d skipped\n", go, tp, tf, ts, ap, af, as}' "$log"
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: build_output/v0.45.0.zip
+          if-no-files-found: error
